@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AGY監測 — Antigravity 本機唯讀觀測台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Top 1C Pixel HUD -->
+    <header id="hud-1c" class="hud-1c rpg-panel" aria-label="1C 魔力負重與篝火儀表板">
+      <div class="hud-brand-row">
+        <div class="hud-title-group">
+          <button id="btn-toggle-sidebar" class="pixel-btn icon-btn" type="button" title="摺疊/展開任務欄 (Alt+S)" aria-label="摺疊或展開任務欄">☰ 小隊欄</button>
+          <span class="brand-badge">⚔ AGY監測</span>
+          <span id="conn-badge" class="status-pill status-connecting">● 連線中</span>
+          <span class="readonly-pill" title="嚴格唯讀・零外連・零 LLM Token">🔒 嚴格唯讀</span>
+          <span id="active-conv-title" class="active-conv-title">尚未選擇冒險對話</span>
+          <span id="rewind-badge" class="rewind-pill hidden" title="偵測到時光倒流 (Rewind) 並已摺疊無效步驟"></span>
+        </div>
+        <div class="hud-controls">
+          <button id="btn-toggle-stage" class="pixel-btn" type="button" title="摺疊/展開像素營地 (Alt+C)">⛺ 營地 (Alt+C)</button>
+          <button id="btn-toggle-life" class="pixel-btn is-active" type="button" title="切換營地生活模式 (Alt+L)">🏕 生活: 開 (Alt+L)</button>
+          <button id="btn-toggle-follow" class="pixel-btn is-active" type="button" title="切換自動追隨最新步驟 (Alt+F)">⬇ 追隨: 開 (Alt+F)</button>
+          <button id="btn-toggle-sfx" class="pixel-btn" type="button" title="開啟/靜音 8-bit 提示音效 (Alt+M)">🔇 音效: 靜音 (Alt+M)</button>
+          <button id="btn-refresh-now" class="pixel-btn" type="button" title="立即重新讀取">↻ 重整</button>
+        </div>
+      </div>
+
+      <div class="hud-metrics-grid">
+        <!-- Context Gauge -->
+        <section class="hud-card" aria-label="魔力負重 (Context)">
+          <div class="hud-card-head">
+            <span class="hud-label">🔮 魔力負重 (Context)</span>
+            <span id="hud-context-numbers" class="mono-num">0 / 512,000 (0.0%)</span>
+          </div>
+          <div id="context-bar-wrap" class="pixel-bar-wrap" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="bar-cache-read" class="bar-seg bar-cache" title="快取命中 (cacheReadTokens)"></div>
+            <div id="bar-uncached" class="bar-seg bar-uncached" title="新輸入 (uncachedInputTokens)"></div>
+            <div id="bar-output" class="bar-seg bar-output" title="輸出 (outputTokens)"></div>
+            <div id="compaction-flag" class="compaction-flag" title="營地重整警戒線 (CHECKPOINT Compaction Threshold)">
+              <span class="flag-head">🚩</span>
+            </div>
+          </div>
+          <div class="hud-card-sub">
+            <span id="hud-token-breakdown" class="mono-num">快取: 0 | 新輸入: 0 | 輸出: 0</span>
+            <span id="hud-compaction-info" class="mono-num">壓縮線: 475,000 | 預估剩餘: —</span>
+          </div>
+        </section>
+
+        <!-- Campfire Cache Heat -->
+        <section class="hud-card" aria-label="篝火餘溫 (Cache)">
+          <div class="hud-card-head">
+            <span class="hud-label">🔥 篝火餘溫 (Cache)</span>
+            <span id="hud-cache-tier" class="cache-badge cache-cold">已冷卻 (Cold)</span>
+          </div>
+          <div class="hud-cache-body">
+            <div id="hud-cache-countdown" class="mono-num cache-countdown">剩餘保留: —</div>
+            <div id="hud-cache-detail" class="mono-num">家族: gemini | 命中率: 0.0%</div>
+            <div id="hud-model-name" class="mono-num model-tag">模型: —</div>
+          </div>
+        </section>
+
+        <!-- Mini Pixel Step Chart -->
+        <section class="hud-card hud-chart-card" aria-label="步數水位趨勢圖">
+          <div class="hud-card-head">
+            <span class="hud-label">📈 水位脈動 &amp; 營地重整</span>
+            <span id="hud-series-meta" class="mono-num">0 步</span>
+          </div>
+          <canvas id="mini-step-chart" width="260" height="54" aria-label="Context 步數趨勢圖"></canvas>
+        </section>
+      </div>
+    </header>
+
+    <!-- Main Body: Left Drawer + Right Workspace -->
+    <div class="workspace-grid">
+      <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+      <!-- Left Sidebar: Quest List + 1A Squad Tree -->
+      <aside id="left-sidebar" class="left-sidebar rpg-panel" aria-label="任務清單與小隊編制">
+        <div class="sidebar-section quest-section">
+          <div class="section-head">
+            <h2>📜 冒險任務板 (Conversations)</h2>
+            <span id="conv-count-badge" class="count-pill mono-num">0</span>
+          </div>
+          <div class="filter-bar">
+            <select id="flavor-filter" class="pixel-input" aria-label="篩選 Antigravity 環境來源">
+              <option value="">全部來源 (Flavors)</option>
+              <option value="antigravity">antigravity</option>
+              <option value="antigravity-cli">antigravity-cli</option>
+              <option value="antigravity-ide">antigravity-ide</option>
+              <option value="jetski">jetski</option>
+            </select>
+            <input id="conv-search" class="pixel-input" type="search" placeholder="搜尋標題 / ID / 專案..." aria-label="搜尋對話">
+          </div>
+          <div class="checkbox-row">
+            <label class="toggle-check">
+              <input id="chk-show-subagents" type="checkbox">
+              <span>獨立顯示子任務 (Subagents)</span>
+            </label>
+          </div>
+          <ul id="conv-list" class="conv-list" role="listbox" aria-label="對話列表"></ul>
+        </div>
+
+        <div class="sidebar-section squad-section">
+          <div class="section-head">
+            <h2>🛡 小隊編制 (Subagents / Swarm)</h2>
+            <span id="squad-count-badge" class="count-pill mono-num">0</span>
+          </div>
+          <div id="squad-tree" class="squad-tree" aria-label="1A Subagent 階層樹"></div>
+        </div>
+      </aside>
+
+      <!-- Right Workspace: Pixel Camp Stage + 1B Tabs -->
+      <main id="right-workspace" class="right-workspace">
+        <!-- Top Pixel Camp Stage -->
+        <section id="stage-panel" class="stage-panel rpg-panel" aria-label="16-bit 像素冒險營地">
+          <div class="stage-header">
+            <div class="stage-title">
+              <span>⛺ 像素冒險營地 (Live Camp Stage)</span>
+              <span id="stage-selected-agent" class="agent-chip">主指揮官</span>
+            </div>
+            <div class="stage-legend">
+              <span class="legend-item">🔥 篝火 = Cache 熱度</span>
+              <span class="legend-item">📜 飛鴿 = 跨代理傳訊</span>
+              <span class="legend-item">⛺ 點設施聯動</span>
+              <span class="legend-item">🖱 點擊角色可聯動小隊樹</span>
+            </div>
+          </div>
+          <div id="stage-canvas-wrap" class="stage-canvas-wrap">
+            <canvas id="pixel-camp-canvas" width="960" height="280" aria-label="小隊角色與篝火像素舞台"></canvas>
+          </div>
+        </section>
+
+        <!-- Active Phase Visual Highlight & Recent Artifact Quick Preview Bar -->
+        <section id="live-phase-strip" class="live-phase-strip rpg-panel" aria-label="活躍階段與最新產物快速預覽">
+          <div class="live-phase-row">
+            <div class="phase-highlight-box">
+              <span id="live-phase-pill" class="phase-pill phase-slate">● 營地待機</span>
+              <span id="live-phase-focus" class="phase-focus-text" title="目前活躍焦點">尚無活躍焦點</span>
+              <span id="live-phase-progress" class="phase-progress-pill mono-num hidden">步驟 0/0</span>
+              <button id="btn-jump-latest-step" class="pixel-btn phase-mini-btn" type="button" title="跳至最新活躍步驟">🎯 定位步驟</button>
+            </div>
+            <div class="recent-artifacts-box">
+              <span class="recent-art-label">💎 最新產物:</span>
+              <div id="recent-artifacts-bar" class="recent-artifacts-bar"></div>
+              <button id="btn-toggle-quick-preview" class="pixel-btn phase-mini-btn hidden" type="button" title="展開/收合最新產物快覽">👁 快覽</button>
+            </div>
+          </div>
+          <div id="quick-artifact-drawer" class="quick-artifact-drawer hidden">
+            <div class="quick-artifact-head">
+              <span id="quick-artifact-meta" class="mono-num">尚未選擇產物</span>
+              <div class="quick-artifact-actions">
+                <button id="btn-open-in-artifacts" class="pixel-btn phase-mini-btn" type="button">📂 寶箱檢視</button>
+                <button id="btn-close-quick-preview" class="pixel-btn phase-mini-btn" type="button" title="關閉快速預覽">✕</button>
+              </div>
+            </div>
+            <div id="quick-artifact-body" class="quick-artifact-body"></div>
+          </div>
+        </section>
+
+        <!-- Bottom 1B Tabs -->
+        <section id="tabs-panel" class="tabs-panel rpg-panel" aria-label="1B 執行軌跡與產物檢視區">
+          <nav class="tab-bar" role="tablist" aria-label="檢視分頁">
+            <button class="tab-btn is-active" type="button" role="tab" aria-selected="true" data-tab="transcript">📖 冒險軌跡 (Transcript)</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="messages">
+              <span>📜 傳訊捲軸 (Messages)</span>
+              <span id="tab-msg-badge" class="tab-badge mono-num hidden">0</span>
+            </button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="artifacts">
+              <span>💎 產物寶箱 (Artifacts)</span>
+              <span id="tab-art-badge" class="tab-badge mono-num hidden">0</span>
+            </button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="snapshots">🕰 時光快照 (Git Diff)</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="swarm">🐝 蜂群看板 (Swarm)</button>
+          </nav>
+
+          <div class="tab-content-host">
+            <!-- Transcript Tab -->
+            <div id="tab-transcript" class="tab-pane is-active" role="tabpanel">
+              <div id="transcript-scroll" class="scroll-viewport">
+                <div id="transcript-list" class="transcript-list"></div>
+              </div>
+              <button id="btn-new-actions-pill" class="floating-pill hidden" type="button">⬇ 0 筆新行動</button>
+            </div>
+
+            <!-- Messages Tab -->
+            <div id="tab-messages" class="tab-pane" role="tabpanel">
+              <div class="scroll-viewport">
+                <div id="messages-list" class="messages-list"></div>
+              </div>
+            </div>
+
+            <!-- Artifacts Tab -->
+            <div id="tab-artifacts" class="tab-pane" role="tabpanel">
+              <div class="split-pane">
+                <div class="split-list-col">
+                  <ul id="artifacts-list" class="artifacts-list"></ul>
+                </div>
+                <div class="split-preview-col">
+                  <div id="artifact-preview-meta" class="preview-meta">請選擇左側產物檢視內容</div>
+                  <div id="artifact-preview-body" class="preview-body"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Git Snapshots Tab -->
+            <div id="tab-snapshots" class="tab-pane" role="tabpanel">
+              <div class="split-pane">
+                <div class="split-list-col">
+                  <ul id="snapshots-list" class="snapshots-list"></ul>
+                </div>
+                <div class="split-preview-col">
+                  <div id="snapshot-diff-meta" class="preview-meta">請選擇左側快照提交檢視 Git Diff</div>
+                  <pre id="snapshot-diff-body" class="diff-pre mono-num"></pre>
+                </div>
+              </div>
+            </div>
+
+            <!-- Swarm Tab -->
+            <div id="tab-swarm" class="tab-pane" role="tabpanel">
+              <div class="scroll-viewport">
+                <div id="swarm-view" class="swarm-view"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
