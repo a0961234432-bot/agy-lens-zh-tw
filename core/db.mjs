@@ -156,13 +156,90 @@ function matchesSubstring(conv, needle) {
   return fields.some((val) => typeof val === 'string' && val.toLowerCase().includes(needle));
 }
 
-function buildFtsMatchQuery(rawQuery) {
-  const tokens = rawQuery
-    .trim()
+const FTS_META_CHARS_RE = /["*^():{}\[\]+\-\\/,;~`!@#$%&=?<>|]+/g;
+const FTS_OPERATORS_RE = /^(?:AND|OR|NOT|NEAR)$/;
+const CANDIDATE_SNIPPET_COLS = ['title', 'user_body', 'agent_body', 'preview', 'workspace', 'project'];
+
+function tokenizeSafeFtsQuery(rawQuery) {
+  if (typeof rawQuery !== 'string') {
+    return [];
+  }
+  const cleaned = rawQuery.replace(FTS_META_CHARS_RE, ' ').trim();
+  if (!cleaned) {
+    return [];
+  }
+  return cleaned
     .split(/\s+/)
-    .filter(Boolean)
-    .map((tok) => `"${tok.replace(/"/g, '""')}"`);
-  return tokens.join(' AND ');
+    .map((tok) => tok.trim())
+    .filter((tok) => tok.length > 0 && !FTS_OPERATORS_RE.test(tok));
+}
+
+export function sanitizeFtsQuery(rawQuery) {
+  return tokenizeSafeFtsQuery(rawQuery).join(' ');
+}
+
+export function buildFtsMatchQuery(rawQuery) {
+  const tokens = tokenizeSafeFtsQuery(rawQuery);
+  if (tokens.length === 0) {
+    return '';
+  }
+  return tokens.map((tok) => `"${tok.replace(/"/g, '""')}"`).join(' AND ');
+}
+
+function getTableColumns(db, tableName) {
+  return db.prepare(`PRAGMA table_info(${tableName})`).all();
+}
+
+function makeFallbackSnippet(text, tokens) {
+  const source = String(text || '');
+  if (!source) return '';
+  const lower = source.toLowerCase();
+  for (const tok of tokens) {
+    const idx = lower.indexOf(tok.toLowerCase());
+    if (idx !== -1) {
+      const start = Math.max(0, idx - 32);
+      const end = Math.min(source.length, idx + tok.length + 48);
+      const prefix = start > 0 ? '...' : '';
+      const suffix = end < source.length ? '...' : '';
+      return (
+        prefix +
+        source.slice(start, idx) +
+        '[[' +
+        source.slice(idx, idx + tok.length) +
+        ']]' +
+        source.slice(idx + tok.length, end) +
+        suffix
+      );
+    }
+  }
+  return source.slice(0, 96);
+}
+
+function findFallbackMatch(conv, tokens) {
+  const candidates = [
+    ['title', conv.title],
+    ['preview', conv.preview],
+    ['project', conv.project_id],
+    ['workspace', (conv.workspace_uris || []).join(' ')],
+    ['agent_name', conv.agent_name],
+    ['conversation_id', conv.conversation_id],
+  ];
+  for (const [field, value] of candidates) {
+    const text = String(value || '');
+    const lower = text.toLowerCase();
+    for (const tok of tokens) {
+      if (lower.includes(tok.toLowerCase())) {
+        return {
+          matchedField: field,
+          snippet: makeFallbackSnippet(text, tokens),
+        };
+      }
+    }
+  }
+  return {
+    matchedField: 'title',
+    snippet: String(conv.title || conv.preview || '').slice(0, 96),
+  };
 }
 
 export function listConversations({
@@ -254,26 +331,102 @@ export function getConversationSummary(conversationId, { geminiRoot, flavor } = 
   return null;
 }
 
-export function searchConversationsFts(query, { geminiRoot, flavor, limit = 50 } = {}) {
+const FTS_UNINDEXED_META_COLS = new Set([
+  'conversation_id',
+  'chunk_index',
+  'chunk_first_step',
+  'chunk_last_step',
+  'last_modified_time',
+  'step_count',
+  'last_step_created_at',
+  'archived',
+  'user_step_byte_offsets',
+  'agent_step_byte_offsets',
+]);
+
+function pickSnippetColumns(ftsCols) {
+  const byName = new Map(ftsCols.map((col) => [col.name, col.cid]));
+  const preferred = CANDIDATE_SNIPPET_COLS
+    .filter((name) => byName.has(name))
+    .map((name) => ({ name, cid: byName.get(name) }));
+  if (preferred.length > 0) {
+    return preferred;
+  }
+  return ftsCols
+    .filter((col) => !FTS_UNINDEXED_META_COLS.has(col.name))
+    .map((col) => ({ name: col.name, cid: col.cid }));
+}
+
+function extractBestSnippet(row, snippetCols) {
+  for (const col of snippetCols) {
+    const val = row[`snippet_${col.name}`];
+    if (typeof val === 'string' && val.includes('[[') && val.includes(']]')) {
+      return { matchedField: col.name, snippet: val };
+    }
+  }
+  for (const col of snippetCols) {
+    const val = row[`snippet_${col.name}`];
+    if (typeof val === 'string' && val.trim()) {
+      return { matchedField: col.name, snippet: val };
+    }
+  }
+  return {
+    matchedField: snippetCols[0]?.name || 'title',
+    snippet: '',
+  };
+}
+
+function fetchSummariesByIds(db, ids, flavor, parentMap) {
+  const map = new Map();
+  if (!ids.length) return map;
+  const CHUNK = 400;
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const slice = ids.slice(i, i + CHUNK);
+    const placeholders = slice.map(() => '?').join(', ');
+    const rows = db
+      .prepare(`SELECT ${SUMMARY_COLUMNS} FROM conversation_summaries WHERE conversation_id IN (${placeholders})`)
+      .all(...slice);
+    for (const row of rows) {
+      const normalized = normalizeRow(row, flavor, parentMap);
+      map.set(normalized.conversation_id, normalized);
+    }
+  }
+  return map;
+}
+
+export function searchConversationsFts(
+  query,
+  { geminiRoot, flavor, includeSubagents = true, limit = 50 } = {},
+) {
   if (flavor !== undefined && flavor !== null && flavor !== '') {
     assertSafeFlavor(flavor);
   }
 
-  const trimmed = typeof query === 'string' ? query.trim() : '';
-  if (!trimmed) {
-    const listed = listConversations({ geminiRoot, flavor, limit });
+  const flavors = discoverFlavors(geminiRoot);
+  const tokens = tokenizeSafeFtsQuery(query);
+  const ftsQuery = buildFtsMatchQuery(query);
+
+  if (tokens.length === 0 || !ftsQuery) {
     return {
-      flavors: listed.flavors,
-      conversations: listed.conversations,
+      flavors,
+      conversations: [],
+      results: [],
       usedFts: false,
     };
   }
 
-  const flavors = discoverFlavors(geminiRoot);
   const targetFlavors = flavors.filter((f) => f.dbExists && (!flavor || f.flavor === flavor));
-  const needle = trimmed.toLowerCase();
-  const ftsQuery = buildFtsMatchQuery(trimmed);
-  const matched = [];
+  const boundedLimit = Math.max(0, Number(limit) || 0);
+  if (boundedLimit === 0) {
+    return {
+      flavors,
+      conversations: [],
+      results: [],
+      usedFts: false,
+    };
+  }
+
+  const matchedEntries = [];
   let usedFts = false;
 
   for (const f of targetFlavors) {
@@ -282,25 +435,97 @@ export function searchConversationsFts(query, { geminiRoot, flavor, limit = 50 }
       const parentMap = readParentMap(db);
       let flavorHandledByFts = false;
 
-      if (hasTable(db, 'conversations_fts') && ftsQuery) {
+      if (hasTable(db, 'conversations_fts')) {
         try {
-          const ftsRows = db
-            .prepare(
-              'SELECT DISTINCT conversation_id FROM conversations_fts WHERE conversations_fts MATCH ? LIMIT ?',
-            )
-            .all(ftsQuery, Math.max(1, Number(limit) || 50));
-          const ids = ftsRows.map((r) => String(r.conversation_id)).filter(Boolean);
-          if (ids.length > 0) {
-            const placeholders = ids.map(() => '?').join(', ');
-            const summaryRows = db
-              .prepare(
-                `SELECT ${SUMMARY_COLUMNS} FROM conversation_summaries WHERE conversation_id IN (${placeholders})`,
-              )
-              .all(...ids);
-            for (const row of summaryRows) {
-              matched.push(normalizeRow(row, f.flavor, parentMap));
+          const ftsCols = getTableColumns(db, 'conversations_fts');
+          const colNames = new Set(ftsCols.map((c) => c.name));
+          const hasChunkIndex = colNames.has('chunk_index');
+          const snippetCols = pickSnippetColumns(ftsCols);
+
+          const selectParts = ['conversation_id'];
+          if (hasChunkIndex) {
+            selectParts.push('chunk_index');
+          }
+          selectParts.push('bm25(conversations_fts) AS rank');
+          for (const sc of snippetCols) {
+            selectParts.push(
+              `snippet(conversations_fts, ${sc.cid}, '[[', ']]', '...', 16) AS snippet_${sc.name}`,
+            );
+          }
+
+          const rawFtsLimit = Math.max(100, boundedLimit * 5);
+          const ftsSql = `SELECT ${selectParts.join(', ')} FROM conversations_fts WHERE conversations_fts MATCH ? ORDER BY rank ASC LIMIT ?`;
+          const ftsRows = db.prepare(ftsSql).all(ftsQuery, rawFtsLimit);
+
+          const bestByConv = new Map();
+          for (const row of ftsRows) {
+            const convId = row.conversation_id ? String(row.conversation_id) : '';
+            if (!convId) continue;
+            const rank = Number.isFinite(Number(row.rank)) ? Number(row.rank) : 0;
+            const chunkIndex = hasChunkIndex ? (Number(row.chunk_index) || 0) : 0;
+            const existing = bestByConv.get(convId);
+            if (!existing || rank < existing.rank || (rank === existing.rank && chunkIndex < existing.chunkIndex)) {
+              const { matchedField, snippet } = extractBestSnippet(row, snippetCols);
+              bestByConv.set(convId, {
+                conversation_id: convId,
+                chunkIndex,
+                rank,
+                matchedField,
+                snippet,
+              });
             }
           }
+
+          if (bestByConv.size > 0) {
+            const summaryById = fetchSummariesByIds(db, [...bestByConv.keys()], f.flavor, parentMap);
+            for (const [convId, best] of bestByConv.entries()) {
+              const summary = summaryById.get(convId) || {
+                flavor: f.flavor,
+                conversation_id: convId,
+                title: '',
+                preview: '',
+                step_count: 0,
+                last_modified_time: null,
+                lastModifiedTimeMs: null,
+                workspace_uris: [],
+                status: '',
+                source: '',
+                project_id: '',
+                agent_name: '',
+                parent_conversation_id: parentMap.get(convId) || '',
+                nesting_depth: 0,
+                battle_id: '',
+                winning_conversation_id: '',
+                not_fully_idle: false,
+                not_fully_idle_int: 0,
+                killed: false,
+                killed_int: 0,
+                last_user_input_time: null,
+                last_user_input_step_index: null,
+                app_data_dir: '',
+                group_id: '',
+              };
+              if (!includeSubagents && summary.parent_conversation_id !== '') {
+                continue;
+              }
+              matchedEntries.push({
+                summary,
+                result: {
+                  conversation_id: convId,
+                  flavor: f.flavor,
+                  title: summary.title,
+                  last_modified_time: summary.last_modified_time,
+                  step_count: summary.step_count,
+                  parent_conversation_id: summary.parent_conversation_id,
+                  matchedField: best.matchedField,
+                  chunkIndex: best.chunkIndex,
+                  snippet: best.snippet,
+                  rank: best.rank,
+                },
+              });
+            }
+          }
+
           usedFts = true;
           flavorHandledByFts = true;
         } catch {
@@ -312,10 +537,30 @@ export function searchConversationsFts(query, { geminiRoot, flavor, limit = 50 }
         const rows = db
           .prepare(`SELECT ${SUMMARY_COLUMNS} FROM conversation_summaries`)
           .all();
+        const lowerTokens = tokens.map((t) => t.toLowerCase());
         for (const row of rows) {
           const normalized = normalizeRow(row, f.flavor, parentMap);
-          if (matchesSubstring(normalized, needle)) {
-            matched.push(normalized);
+          if (!includeSubagents && normalized.parent_conversation_id !== '') {
+            continue;
+          }
+          const allMatch = lowerTokens.every((tok) => matchesSubstring(normalized, tok));
+          if (allMatch) {
+            const fb = findFallbackMatch(normalized, tokens);
+            matchedEntries.push({
+              summary: normalized,
+              result: {
+                conversation_id: normalized.conversation_id,
+                flavor: f.flavor,
+                title: normalized.title,
+                last_modified_time: normalized.last_modified_time,
+                step_count: normalized.step_count,
+                parent_conversation_id: normalized.parent_conversation_id,
+                matchedField: fb.matchedField,
+                chunkIndex: 0,
+                snippet: fb.snippet,
+                rank: 0,
+              },
+            });
           }
         }
       }
@@ -324,12 +569,19 @@ export function searchConversationsFts(query, { geminiRoot, flavor, limit = 50 }
     }
   }
 
-  matched.sort(sortByLastModifiedDesc);
-  const boundedLimit = Math.max(0, Number(limit) || 0);
+  matchedEntries.sort((a, b) => {
+    if (a.result.rank !== b.result.rank) {
+      return a.result.rank - b.result.rank;
+    }
+    return sortByLastModifiedDesc(a.summary, b.summary);
+  });
+
+  const sliced = matchedEntries.slice(0, boundedLimit);
 
   return {
     flavors,
-    conversations: matched.slice(0, boundedLimit),
+    conversations: sliced.map((item) => item.summary),
+    results: sliced.map((item) => item.result),
     usedFts,
   };
 }

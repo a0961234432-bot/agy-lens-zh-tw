@@ -1,3 +1,7 @@
+> [!CAUTION]
+> **RETIRED / ARCHIVED (2026-12-17)**
+> 本專案已正式退役並停止維護，由原生 Tauri v2 + Rust 桌面遙測座艙 **[`agy-cockpit`](../agy-cockpit/README.md)** 全面接手（無需本機 `:9751` HTTP 常駐伺服器與瀏覽器頁面）。本倉庫僅保留歷史參考。
+
 # AGY 監測 (`agy-lens-zh-tw`)
 
 [![CI](https://github.com/a0961234432-bot/agy-lens-zh-tw/actions/workflows/ci.yml/badge.svg)](https://github.com/a0961234432-bot/agy-lens-zh-tw/actions/workflows/ci.yml)

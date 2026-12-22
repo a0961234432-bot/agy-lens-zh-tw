@@ -164,6 +164,18 @@ const els = {
   snapshotDiffMeta: document.getElementById('snapshot-diff-meta'),
   snapshotDiffBody: document.getElementById('snapshot-diff-body'),
   swarmView: document.getElementById('swarm-view'),
+  ftsSearchInput: document.getElementById('fts-search-input'),
+  ftsFlavorFilter: document.getElementById('fts-flavor-filter'),
+  ftsIncludeSubagents: document.getElementById('fts-include-subagents'),
+  btnFtsSearch: document.getElementById('btn-fts-search'),
+  ftsEngineBadge: document.getElementById('fts-engine-badge'),
+  ftsResultSummary: document.getElementById('fts-result-summary'),
+  ftsResultsList: document.getElementById('fts-results-list'),
+  statsFlavorFilter: document.getElementById('stats-flavor-filter'),
+  statsTopNSelect: document.getElementById('stats-topn-select'),
+  btnRefreshStats: document.getElementById('btn-refresh-stats'),
+  statsCacheTelemetry: document.getElementById('stats-cache-telemetry'),
+  statsView: document.getElementById('stats-view'),
 };
 
 function extractLatestToolByNode(steps, nodeId) {
@@ -238,6 +250,7 @@ const appState = {
   quickPreviewOpen: false,
   quickPreviewPath: null,
   selectedCommitHash: null,
+  statsLoaded: false,
   eventSource: null,
   sseReconnectTimer: null,
 };
@@ -1273,6 +1286,439 @@ function renderSwarm(swarmObj) {
   }
 }
 
+const MATCHED_FIELD_LABELS = Object.freeze({
+  title: '標題',
+  user_body: '使用者訊息',
+  agent_body: '代理回覆',
+  preview: '摘要',
+  workspace: '工作區',
+  project: '專案',
+  agent_name: '代理名稱',
+  conversation_id: '對話 ID',
+});
+
+function matchedFieldZh(field) {
+  return MATCHED_FIELD_LABELS[field] || String(field || '內容');
+}
+
+function appendHighlightedSnippet(container, snippetText) {
+  const text = String(snippetText || '');
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('[[', cursor);
+    if (start === -1) {
+      container.appendChild(document.createTextNode(text.slice(cursor)));
+      break;
+    }
+    if (start > cursor) {
+      container.appendChild(document.createTextNode(text.slice(cursor, start)));
+    }
+    const end = text.indexOf(']]', start + 2);
+    if (end === -1) {
+      container.appendChild(document.createTextNode(text.slice(start)));
+      break;
+    }
+    const mark = document.createElement('mark');
+    mark.className = 'fts-hit';
+    mark.textContent = text.slice(start + 2, end);
+    container.appendChild(mark);
+    cursor = end + 2;
+  }
+}
+
+function renderFtsResults(data) {
+  if (!els.ftsResultsList) return;
+  clearElement(els.ftsResultsList);
+
+  const results = Array.isArray(data?.results) ? data.results : [];
+  if (!data?.query || !String(data.query).trim()) {
+    els.ftsEngineBadge.textContent = '● 待命中';
+    els.ftsEngineBadge.className = 'status-pill';
+    els.ftsResultSummary.textContent = '請輸入關鍵字開始搜尋';
+    return;
+  }
+
+  if (data.usedFts) {
+    els.ftsEngineBadge.textContent = '⚡ FTS5 索引命中';
+    els.ftsEngineBadge.className = 'status-pill status-live';
+  } else {
+    els.ftsEngineBadge.textContent = '🔎 摘要模糊比對 (Fallback)';
+    els.ftsEngineBadge.className = 'status-pill status-connecting';
+  }
+
+  els.ftsResultSummary.textContent = `共 ${formatNumber(data.total ?? results.length)} 筆結果`;
+
+  if (results.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = '查無符合條件的對話內容';
+    els.ftsResultsList.appendChild(empty);
+    return;
+  }
+
+  for (const item of results) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'fts-result-card';
+
+    const head = document.createElement('div');
+    head.className = 'fts-result-head';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'fts-result-title';
+    titleEl.textContent = item.title || item.conversation_id.slice(0, 12);
+
+    const badges = document.createElement('div');
+    badges.className = 'fts-result-badges mono-num';
+
+    const flavorTag = document.createElement('span');
+    flavorTag.className = 'flavor-tag';
+    flavorTag.textContent = item.flavor;
+
+    const fieldTag = document.createElement('span');
+    fieldTag.className = 'fts-field-tag';
+    fieldTag.textContent = `命中: ${matchedFieldZh(item.matchedField)}`;
+
+    const metaSpan = document.createElement('span');
+    metaSpan.textContent = `${formatNumber(item.step_count)} 步 · ${formatIsoShort(item.last_modified_time)}`;
+
+    badges.appendChild(flavorTag);
+    badges.appendChild(fieldTag);
+    badges.appendChild(metaSpan);
+
+    head.appendChild(titleEl);
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    if (item.snippet) {
+      const snipEl = document.createElement('div');
+      snipEl.className = 'fts-snippet';
+      appendHighlightedSnippet(snipEl, item.snippet);
+      card.appendChild(snipEl);
+    }
+
+    card.addEventListener('click', () => {
+      sfx.playSelectCue();
+      selectQuest(item.conversation_id, item.flavor);
+      switchTab('transcript');
+    });
+
+    els.ftsResultsList.appendChild(card);
+  }
+}
+
+async function runFtsSearch() {
+  if (!els.ftsSearchInput) return;
+  const q = els.ftsSearchInput.value.trim();
+  if (!q) {
+    renderFtsResults({ query: '', usedFts: false, total: 0, results: [] });
+    return;
+  }
+
+  const params = new URLSearchParams({ q, limit: '50' });
+  if (els.ftsFlavorFilter?.value) {
+    params.set('flavor', els.ftsFlavorFilter.value);
+  }
+  if (els.ftsIncludeSubagents) {
+    params.set('includeSubagents', els.ftsIncludeSubagents.checked ? 'true' : 'false');
+  }
+
+  els.ftsEngineBadge.textContent = '● 檢索中...';
+  els.ftsEngineBadge.className = 'status-pill status-connecting';
+
+  try {
+    const data = await fetchJson(`/api/search?${params.toString()}`);
+    renderFtsResults(data);
+  } catch (err) {
+    els.ftsEngineBadge.textContent = '● 檢索失敗';
+    els.ftsEngineBadge.className = 'status-pill status-offline';
+    els.ftsResultSummary.textContent = err.message || '查詢失敗';
+  }
+}
+
+const FAMILY_LABELS = Object.freeze({
+  gemini: 'Gemini 家族',
+  claude: 'Claude 家族',
+  openai: 'OpenAI 家族',
+});
+
+function createStatsTable(headers, rowsBuilder) {
+  const wrap = document.createElement('div');
+  wrap.className = 'stats-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'stats-table';
+
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const h of headers) {
+    const th = document.createElement('th');
+    if (h.num) th.className = 'num';
+    th.textContent = h.label;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement('tbody');
+  rowsBuilder(tbody);
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  return wrap;
+}
+
+function appendTextCell(tr, text, className = '') {
+  const td = document.createElement('td');
+  if (className) td.className = className;
+  td.textContent = text;
+  tr.appendChild(td);
+  return td;
+}
+
+function renderTokenStats(data) {
+  if (!els.statsView) return;
+  clearElement(els.statsView);
+
+  if (!data || !data.totals) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = '尚無統計資料';
+    els.statsView.appendChild(empty);
+    return;
+  }
+
+  const t = data.totals;
+  if (els.statsCacheTelemetry) {
+    els.statsCacheTelemetry.textContent =
+      `快取命中 ${formatNumber(data.cacheHits)} / 未命中 ${formatNumber(data.cacheMisses)} · 更新於 ${formatIsoShort(data.generatedAt)}`;
+  }
+
+  // 1. KPI Cards
+  const kpiGrid = document.createElement('div');
+  kpiGrid.className = 'stats-kpi-grid';
+  const kpis = [
+    {
+      label: '對話 / 軌跡檔數',
+      value: `${formatNumber(t.conversations)} / ${formatNumber(t.transcripts)}`,
+      sub: '資料庫總數 / 含 transcript',
+    },
+    {
+      label: '總推論步數 (Planner)',
+      value: formatNumber(t.plannerSteps),
+      sub: '已摺疊 Rewind 無效步驟',
+    },
+    {
+      label: '總消耗 Tokens',
+      value: formatNumber(t.totalTokens),
+      sub: `Prompt ${formatNumber(t.promptTokens)}`,
+    },
+    {
+      label: 'Cache 讀取 Tokens',
+      value: formatNumber(t.cacheReadTokens),
+      sub: `整體命中率 ${formatPercent(t.overallCacheHitRatio)}`,
+    },
+    {
+      label: '新輸入 Tokens',
+      value: formatNumber(t.uncachedInputTokens),
+      sub: 'Uncached Input',
+    },
+    {
+      label: '輸出 Tokens',
+      value: formatNumber(t.outputTokens),
+      sub: 'Output Tokens',
+    },
+  ];
+  for (const kpi of kpis) {
+    const card = document.createElement('div');
+    card.className = 'stats-kpi-card';
+    const l = document.createElement('div');
+    l.className = 'stats-kpi-label';
+    l.textContent = kpi.label;
+    const v = document.createElement('div');
+    v.className = 'stats-kpi-value mono-num';
+    v.textContent = kpi.value;
+    const s = document.createElement('div');
+    s.className = 'stats-kpi-sub mono-num';
+    s.textContent = kpi.sub;
+    card.appendChild(l);
+    card.appendChild(v);
+    card.appendChild(s);
+    kpiGrid.appendChild(card);
+  }
+  els.statsView.appendChild(kpiGrid);
+
+  // 2. Family Table
+  const famSec = document.createElement('section');
+  famSec.className = 'stats-section-card';
+  const famTitle = document.createElement('h3');
+  famTitle.className = 'stats-section-title';
+  famTitle.textContent = '🧬 模型家族用量總覽';
+  famSec.appendChild(famTitle);
+
+  const famTable = createStatsTable(
+    [
+      { label: '模型家族' },
+      { label: '對話數', num: true },
+      { label: '步數', num: true },
+      { label: '新輸入', num: true },
+      { label: 'Cache 讀取', num: true },
+      { label: '輸出', num: true },
+      { label: '總 Tokens', num: true },
+      { label: '命中率', num: true },
+    ],
+    (tbody) => {
+      for (const famKey of ['gemini', 'claude', 'openai']) {
+        const b = data.byFamily?.[famKey] || {};
+        const tr = document.createElement('tr');
+        appendTextCell(tr, FAMILY_LABELS[famKey] || famKey);
+        appendTextCell(tr, formatNumber(b.conversations), 'num');
+        appendTextCell(tr, formatNumber(b.steps), 'num');
+        appendTextCell(tr, formatNumber(b.uncachedInputTokens), 'num');
+        appendTextCell(tr, formatNumber(b.cacheReadTokens), 'num');
+        appendTextCell(tr, formatNumber(b.outputTokens), 'num');
+        appendTextCell(tr, formatNumber(b.totalTokens), 'num');
+        appendTextCell(tr, formatPercent(b.cacheHitRatio), 'num');
+        tbody.appendChild(tr);
+      }
+    },
+  );
+  famSec.appendChild(famTable);
+  els.statsView.appendChild(famSec);
+
+  // 3. Per-Model Breakdown Table
+  const modSec = document.createElement('section');
+  modSec.className = 'stats-section-card';
+  const modTitle = document.createElement('h3');
+  modTitle.className = 'stats-section-title';
+  modTitle.textContent = '⚙ 模型明細統計';
+  modSec.appendChild(modTitle);
+
+  const models = Array.isArray(data.byModel) ? data.byModel : [];
+  if (models.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = '尚無模型步數統計資料';
+    modSec.appendChild(empty);
+  } else {
+    const modTable = createStatsTable(
+      [
+        { label: '模型名稱' },
+        { label: '家族' },
+        { label: '步數', num: true },
+        { label: '新輸入', num: true },
+        { label: 'Cache 讀取', num: true },
+        { label: '輸出', num: true },
+        { label: '總 Tokens', num: true },
+        { label: '命中率', num: true },
+      ],
+      (tbody) => {
+        for (const m of models) {
+          const tr = document.createElement('tr');
+          appendTextCell(tr, m.model || 'unknown', 'mono-num');
+          appendTextCell(tr, m.family || 'gemini');
+          appendTextCell(tr, formatNumber(m.steps), 'num');
+          appendTextCell(tr, formatNumber(m.uncachedInputTokens), 'num');
+          appendTextCell(tr, formatNumber(m.cacheReadTokens), 'num');
+          appendTextCell(tr, formatNumber(m.outputTokens), 'num');
+          appendTextCell(tr, formatNumber(m.totalTokens), 'num');
+          appendTextCell(tr, formatPercent(m.cacheHitRatio), 'num');
+          tbody.appendChild(tr);
+        }
+      },
+    );
+    modSec.appendChild(modTable);
+  }
+  els.statsView.appendChild(modSec);
+
+  // 4. Top Conversations Ranking
+  const topSec = document.createElement('section');
+  topSec.className = 'stats-section-card';
+  const topTitle = document.createElement('h3');
+  topTitle.className = 'stats-section-title';
+  topTitle.textContent = '🏆 高 Token 對話 Top 排行（點擊跳轉該對話）';
+  topSec.appendChild(topTitle);
+
+  const topList = Array.isArray(data.topConversations) ? data.topConversations : [];
+  if (topList.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = '尚無對話消耗紀錄';
+    topSec.appendChild(empty);
+  } else {
+    const topTable = createStatsTable(
+      [
+        { label: '#', num: true },
+        { label: '對話標題' },
+        { label: '來源' },
+        { label: '主力模型' },
+        { label: '步數', num: true },
+        { label: 'Cache 讀取', num: true },
+        { label: '新輸入', num: true },
+        { label: '輸出', num: true },
+        { label: '總 Tokens', num: true },
+        { label: '命中率', num: true },
+      ],
+      (tbody) => {
+        topList.forEach((conv, idx) => {
+          const tr = document.createElement('tr');
+          tr.className = 'stats-top-row';
+          tr.title = `${conv.title || conv.conversation_id} (點擊開啟)`;
+          appendTextCell(tr, String(idx + 1), 'num');
+          appendTextCell(
+            tr,
+            conv.title || conv.conversation_id.slice(0, 14),
+            'stats-conv-title-cell',
+          );
+          appendTextCell(tr, conv.flavor);
+          appendTextCell(tr, conv.primaryModel || '—', 'mono-num');
+          appendTextCell(tr, formatNumber(conv.steps), 'num');
+          appendTextCell(tr, formatNumber(conv.cacheReadTokens), 'num');
+          appendTextCell(tr, formatNumber(conv.uncachedInputTokens), 'num');
+          appendTextCell(tr, formatNumber(conv.outputTokens), 'num');
+          appendTextCell(tr, formatNumber(conv.totalTokens), 'num');
+          appendTextCell(tr, formatPercent(conv.cacheHitRatio), 'num');
+          tr.addEventListener('click', () => {
+            sfx.playSelectCue();
+            selectQuest(conv.conversation_id, conv.flavor);
+            switchTab('transcript');
+          });
+          tbody.appendChild(tr);
+        });
+      },
+    );
+    topSec.appendChild(topTable);
+  }
+  els.statsView.appendChild(topSec);
+}
+
+async function loadTokenStats() {
+  if (!els.statsView) return;
+  const params = new URLSearchParams();
+  if (els.statsFlavorFilter?.value) {
+    params.set('flavor', els.statsFlavorFilter.value);
+  }
+  const topN = els.statsTopNSelect?.value || '10';
+  params.set('topN', topN);
+
+  if (els.statsCacheTelemetry) {
+    els.statsCacheTelemetry.textContent = '統計計算中...';
+  }
+
+  try {
+    const data = await fetchJson(`/api/stats/tokens?${params.toString()}`);
+    appState.statsLoaded = true;
+    renderTokenStats(data);
+  } catch (err) {
+    if (els.statsCacheTelemetry) {
+      els.statsCacheTelemetry.textContent = `載入失敗: ${err.message}`;
+    }
+    clearElement(els.statsView);
+    const errBox = document.createElement('div');
+    errBox.className = 'empty-state';
+    errBox.textContent = `無法載入 Token 與 Cache 統計: ${err.message}`;
+    els.statsView.appendChild(errBox);
+  }
+}
+
 async function refreshActiveConversation({ fromSse = false } = {}) {
   const questId = appState.selectedQuestId;
   const inspectedId = appState.inspectedNodeId || questId;
@@ -1534,6 +1980,8 @@ function switchTab(tabName) {
   }
   if (tabName === 'snapshots') {
     refreshSnapshots().catch(() => {});
+  } else if (tabName === 'stats' && !appState.statsLoaded) {
+    loadTokenStats().catch(() => {});
   }
 }
 
@@ -1664,6 +2112,58 @@ els.convSearch.addEventListener('input', () => {
     loadConversations().catch(() => {});
   }, 180);
 });
+
+let ftsDebounce = null;
+if (els.ftsSearchInput) {
+  els.ftsSearchInput.addEventListener('input', () => {
+    clearTimeout(ftsDebounce);
+    ftsDebounce = setTimeout(() => {
+      runFtsSearch().catch(() => {});
+    }, 220);
+  });
+  els.ftsSearchInput.addEventListener('keydown', (evt) => {
+    if (evt.key === 'Enter') {
+      evt.preventDefault();
+      clearTimeout(ftsDebounce);
+      runFtsSearch().catch(() => {});
+    }
+  });
+}
+if (els.btnFtsSearch) {
+  els.btnFtsSearch.addEventListener('click', () => {
+    runFtsSearch().catch(() => {});
+  });
+}
+if (els.ftsFlavorFilter) {
+  els.ftsFlavorFilter.addEventListener('change', () => {
+    if (els.ftsSearchInput?.value.trim()) {
+      runFtsSearch().catch(() => {});
+    }
+  });
+}
+if (els.ftsIncludeSubagents) {
+  els.ftsIncludeSubagents.addEventListener('change', () => {
+    if (els.ftsSearchInput?.value.trim()) {
+      runFtsSearch().catch(() => {});
+    }
+  });
+}
+
+if (els.btnRefreshStats) {
+  els.btnRefreshStats.addEventListener('click', () => {
+    loadTokenStats().catch(() => {});
+  });
+}
+if (els.statsFlavorFilter) {
+  els.statsFlavorFilter.addEventListener('change', () => {
+    loadTokenStats().catch(() => {});
+  });
+}
+if (els.statsTopNSelect) {
+  els.statsTopNSelect.addEventListener('change', () => {
+    loadTokenStats().catch(() => {});
+  });
+}
 
 window.addEventListener('resize', syncLayoutPreferences);
 

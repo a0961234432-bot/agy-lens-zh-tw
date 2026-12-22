@@ -174,6 +174,8 @@
             </button>
             <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="snapshots">🕰 時光快照 (Git Diff)</button>
             <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="swarm">🐝 蜂群看板 (Swarm)</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="search">🔍 全文檢索 (FTS5)</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="stats">📊 用量統計</button>
           </nav>
 
           <div class="tab-content-host">
@@ -222,6 +224,57 @@
             <div id="tab-swarm" class="tab-pane" role="tabpanel">
               <div class="scroll-viewport">
                 <div id="swarm-view" class="swarm-view"></div>
+              </div>
+            </div>
+
+            <!-- FTS5 Full-Text Search Tab -->
+            <div id="tab-search" class="tab-pane" role="tabpanel">
+              <div class="fts-toolbar">
+                <input id="fts-search-input" class="pixel-input fts-search-input" type="search" placeholder="輸入關鍵字進行跨對話全文檢索 (支援中英文 / 程式碼片段)..." aria-label="FTS5 全文檢索關鍵字">
+                <select id="fts-flavor-filter" class="pixel-input fts-flavor-select" aria-label="全文檢索來源篩選">
+                  <option value="">全部來源</option>
+                  <option value="antigravity">antigravity</option>
+                  <option value="antigravity-cli">antigravity-cli</option>
+                  <option value="antigravity-ide">antigravity-ide</option>
+                  <option value="jetski">jetski</option>
+                </select>
+                <label class="toggle-check fts-subagent-toggle">
+                  <input id="fts-include-subagents" type="checkbox" checked>
+                  <span>含子任務</span>
+                </label>
+                <button id="btn-fts-search" class="pixel-btn" type="button">🔍 檢索</button>
+              </div>
+              <div class="fts-status-bar">
+                <span id="fts-engine-badge" class="status-pill">● 待命中</span>
+                <span id="fts-result-summary" class="mono-num">請輸入關鍵字開始搜尋</span>
+              </div>
+              <div class="scroll-viewport">
+                <div id="fts-results-list" class="fts-results-list"></div>
+              </div>
+            </div>
+
+            <!-- Token & Cache Stats Tab -->
+            <div id="tab-stats" class="tab-pane" role="tabpanel">
+              <div class="stats-toolbar">
+                <div class="stats-toolbar-left">
+                  <select id="stats-flavor-filter" class="pixel-input stats-flavor-select" aria-label="用量統計來源篩選">
+                    <option value="">全部來源 (Flavors)</option>
+                    <option value="antigravity">antigravity</option>
+                    <option value="antigravity-cli">antigravity-cli</option>
+                    <option value="antigravity-ide">antigravity-ide</option>
+                    <option value="jetski">jetski</option>
+                  </select>
+                  <select id="stats-topn-select" class="pixel-input stats-topn-select" aria-label="高用量對話排行筆數">
+                    <option value="10">排行 Top 10</option>
+                    <option value="20">排行 Top 20</option>
+                    <option value="50">排行 Top 50</option>
+                  </select>
+                  <button id="btn-refresh-stats" class="pixel-btn" type="button">↻ 重新整理統計</button>
+                </div>
+                <span id="stats-cache-telemetry" class="mono-num stats-telemetry">點擊分頁或重新整理載入統計</span>
+              </div>
+              <div class="scroll-viewport">
+                <div id="stats-view" class="stats-view"></div>
               </div>
             </div>
           </div>

@@ -13,7 +13,12 @@ import {
   resolveArtifactPath,
   resolveConversationDir,
 } from '../core/paths.mjs';
-import { getConversationSummary, listConversations } from '../core/db.mjs';
+import {
+  getConversationSummary,
+  listConversations,
+  searchConversationsFts,
+} from '../core/db.mjs';
+import { computeGlobalTokenStats } from '../core/token-stats.mjs';
 import {
   computeMetrics1C,
   createTranscriptState,
@@ -380,6 +385,7 @@ export function createAgyServer({
 
   const startedAtMs = Date.now();
   const transcriptCache = new Map();
+  const tokenStatsFileCache = new Map();
   const sseClients = new Set();
   let heartbeatTimer = null;
   let closed = false;
@@ -542,6 +548,82 @@ export function createAgyServer({
           return;
         }
         sendError(req, res, 500, 'DB_READ_ERROR', err?.message || '讀取對話列表失敗');
+      }
+      return;
+    }
+
+    if (rawPathname === '/api/search') {
+      const q = searchParams.get('q') ?? '';
+      const flavorParam = searchParams.get('flavor') || undefined;
+      const includeSubagents = searchParams.get('includeSubagents') !== 'false';
+      const limitParam = searchParams.get('limit');
+
+      let limit = 50;
+      if (limitParam !== null && limitParam !== '') {
+        const parsedLimit = parseNonNegInt(limitParam, -1);
+        if (Number.isNaN(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+          sendError(req, res, 400, 'INVALID_LIMIT', 'limit 必須為 1 至 200 之間的整數');
+          return;
+        }
+        limit = parsedLimit;
+      }
+
+      try {
+        const searchRes = searchConversationsFts(q, {
+          geminiRoot: resolvedGeminiRoot,
+          flavor: flavorParam,
+          includeSubagents,
+          limit,
+        });
+        sendJson(req, res, 200, {
+          ok: true,
+          query: q,
+          usedFts: searchRes.usedFts,
+          total: searchRes.results.length,
+          results: searchRes.results,
+        });
+      } catch (err) {
+        const mapped = mapPathError(err);
+        if (mapped) {
+          sendError(req, res, mapped.status, mapped.code, mapped.message);
+          return;
+        }
+        sendError(req, res, 500, 'SEARCH_ERROR', err?.message || '全文檢索失敗');
+      }
+      return;
+    }
+
+    if (rawPathname === '/api/stats/tokens') {
+      const flavorParam = searchParams.get('flavor') || undefined;
+      const topNParam = searchParams.get('topN');
+
+      let topN = 10;
+      if (topNParam !== null && topNParam !== '') {
+        const parsedTopN = parseNonNegInt(topNParam, -1);
+        if (Number.isNaN(parsedTopN) || parsedTopN < 1 || parsedTopN > 100) {
+          sendError(req, res, 400, 'INVALID_TOP_N', 'topN 必須為 1 至 100 之間的整數');
+          return;
+        }
+        topN = parsedTopN;
+      }
+
+      try {
+        const stats = computeGlobalTokenStats(
+          {
+            geminiRoot: resolvedGeminiRoot,
+            flavor: flavorParam,
+            topN,
+          },
+          tokenStatsFileCache,
+        );
+        sendJson(req, res, 200, stats);
+      } catch (err) {
+        const mapped = mapPathError(err);
+        if (mapped) {
+          sendError(req, res, mapped.status, mapped.code, mapped.message);
+          return;
+        }
+        sendError(req, res, 500, 'STATS_ERROR', err?.message || '計算 Token 與 Cache 統計失敗');
       }
       return;
     }

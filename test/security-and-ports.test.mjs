@@ -36,7 +36,7 @@ const FORBIDDEN_REPO_ENTRIES = new Set([
 function walkRepo(dir, results = []) {
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.name === '.git') continue;
+    if (entry.name === '.git' || entry.name === 'graphify-out') continue;
     const fullPath = path.join(dir, entry.name);
     const relPath = path.relative(REPO_ROOT, fullPath);
     results.push({
